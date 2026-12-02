@@ -1,4 +1,6 @@
 #include "runtime_paths.h"
+#include "experiment_variant.h"
+#include "global_headers.h"
 
 #include <windows.h>
 
@@ -442,6 +444,21 @@ void GenPDWriteRunMetadata(
 	out << "    \"scene\": \"" << JsonEscape(EnvValue("GENPD_SCENE")) << "\"\n";
 	out << "  },\n";
 	out << "  \"solver_controls\": {\n";
+	if (GenPDUsesFRProtocol()) {
+		const auto& fr = GenPDFRSettings();
+		const bool gpu = GenPDGetExperimentVariant() == GENPD_VARIANT_GPU_FR;
+		const char* search = !gpu || fr.line_search == FRLineSearch::Serial ? "serial" :
+			fr.line_search == FRLineSearch::HostBatch ? "host-batch" :
+			fr.line_search == FRLineSearch::ReuseUnit ? "reuse-unit" : "device-batch";
+		const char* assembly = !gpu ? "cpu" : fr.assembly == FRAssembly::Scatter ? "scatter" :
+			fr.assembly == FRAssembly::Gather ? "gather" : "fused";
+		out << "    \"fr_scalar_bits\": " << sizeof(ScalarType) * 8 << ",\n"
+			<< "    \"fr_line_search\": \"" << search << "\",\n"
+			<< "    \"fr_derivative\": \"" << (!gpu || fr.direct_derivative ? "direct" : "reconstructed") << "\",\n"
+			<< "    \"fr_assembly\": \"" << assembly << "\",\n"
+			<< "    \"fr_gradient_tolerance\": " << fr.gradient_tolerance << ",\n"
+			<< "    \"fr_armijo_c\": 0.03,\n";
+	}
 	out << "    \"batched_ls_k\": \"" << JsonEscape(EnvValue("GENPD_BATCHED_LS_K")) << "\",\n";
 	out << "    \"armijo_beta\": \"" << JsonEscape(EnvValue("GENPD_ARMIJO_BETA")) << "\",\n";
 	out << "    \"adaptive_ls_history\": \"" << JsonEscape(EnvValue("GENPD_ADAPTIVE_LS_HISTORY")) << "\",\n";

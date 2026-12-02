@@ -76,7 +76,7 @@ void main() {
     if (control_mode == 1) {
         if (control[3] > 0u) {
             control[3] -= 1u;
-            chosen_i = 0;
+            chosen_i = -2; // A reused unit step has no evaluated candidate index.
             accepted = 1;
             step = 1.0;
             write_indirect(0u);
@@ -109,7 +109,7 @@ void main() {
     for (int i = 0; i < candidate_count; ++i) {
         float candidate_energy = energy[energy_offset + i];
         float rhs = base_energy + alpha * candidate_step * gradient_dot_descent;
-        if (candidate_energy <= rhs) {
+        if (!isnan(candidate_energy) && !isinf(candidate_energy) && candidate_energy <= rhs) {
             chosen_i = i;
             accepted = 1;
             step = candidate_step;

@@ -36,6 +36,7 @@
 #include <exception>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 
 #include <Eigen/Eigenvalues>
@@ -1369,6 +1370,11 @@ void Simulation::uploadCSCollisionPrimitives()
 	glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 17, collisionPrimitiveID);
 }
 
+static bool UseDirectFRDerivative()
+{
+	return GenPDGetExperimentVariant() == GENPD_VARIANT_GPU_FR && GenPDFRSettings().direct_derivative;
+}
+
 void Simulation::dispatchCSGradient(bool pure_constraint_only, bool profile_gradient_query)
 {
 	const bool use_edge_scatter = GenPDExperimentUsesEdgeScatter();
@@ -1432,7 +1438,7 @@ void Simulation::dispatchCSGradient(bool pure_constraint_only, bool profile_grad
 			write_stats_location = glGetUniformLocation(gradient_program, "write_stats");
 		}
 		glUniform1i(pure_constraint_location, pure_constraint_only ? 1 : 0);
-		glUniform1i(write_stats_location, (!pure_constraint_only && fuse_gradient_stats) ? 1 : 0);
+		glUniform1i(write_stats_location, (!pure_constraint_only && fuse_gradient_stats) ? (UseDirectFRDerivative() ? 2 : 1) : 0);
 		++g_cs_profile_gradient_dispatches;
 		glDispatchCompute(vertex_group_count, 1, 1);
 		glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
@@ -1450,6 +1456,7 @@ void Simulation::dispatchCSGradient(bool pure_constraint_only, bool profile_grad
 		glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, DescentID);
 		glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 10, testID);
 		glUseProgram(colliEnergy_program);
+		glUniform1i(glGetUniformLocation(colliEnergy_program, "statistic_mode"), UseDirectFRDerivative() ? 1 : 0);
 		++g_cs_profile_stats_dispatches;
 		glDispatchCompute(vertex_group_count, 1, 1);
 		glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
@@ -1457,7 +1464,7 @@ void Simulation::dispatchCSGradient(bool pure_constraint_only, bool profile_grad
 }
 ScalarType Simulation::readCSStatsFromGPU(bool profile_readback)
 {
-	ScalarType stats[6] = { 0, 0, 0, 0, 0, 0 };
+	float stats[6] = {};
 	++g_cs_profile_host_readbacks;
 	TimerWrapper t_stats_readback;
 	if (profile_readback)
@@ -1495,7 +1502,7 @@ void Simulation::updateCSStats(bool readback)
 
 	const bool profile_stats = readback || GenPDProfileGpuQueriesEnabled();
 
-	DispatchCSReduction(compute_program, testID, fixededgesID, partial_group_count, 2u, profile_stats, profile_stats);
+	DispatchCSReduction(compute_program, testID, fixededgesID, partial_group_count, UseDirectFRDerivative() ? 1u : 2u, profile_stats, profile_stats);
 	if (!profile_stats)
 	{
 		return;
@@ -1804,10 +1811,58 @@ bool Simulation::VerifyAdaptiveLineSearchHistoryInvalidation(const std::string& 
 	return pass;
 }
 
+// CPU-FR uses the same ordered plane and sphere projections as collisionResolve.comp.
+// Keep the solver's scalar type throughout, including for FP64 reference trajectories.
+static void ResolveFRReferenceContacts(const std::vector<Primitive*>& primitives, VectorX& x,
+	VectorX& v, ScalarType restitution, ScalarType friction)
+{
+	const ScalarType tangent_factor = std::max<ScalarType>(0, 1 - friction);
+	for (const Primitive* primitive : primitives) {
+		if (!primitive) continue;
+		const Plane* plane = dynamic_cast<const Plane*>(primitive);
+		const Sphere* sphere = dynamic_cast<const Sphere*>(primitive);
+		if (!plane && !sphere) continue;
+		const auto& pos = primitive->m_pos;
+		const EigenVector3 center(pos.x, pos.y, pos.z);
+		EigenVector3 normal = EigenVector3::Zero();
+		if (plane) {
+			const auto& n = plane->Normal();
+			normal = EigenVector3(n.x, n.y, n.z).normalized();
+		}
+		for (Eigen::Index j = 0; j < x.size(); j += 3) {
+			auto position = x.segment<3>(j);
+			ScalarType penetration;
+			if (sphere) {
+				const EigenVector3 delta = position - center;
+				const ScalarType distance = delta.norm();
+				if (distance <= 1e-8) continue;
+				penetration = sphere->Radius() - distance;
+				if (penetration <= 0) continue;
+				normal = delta / distance;
+			} else {
+				penetration = center.y() - position.dot(normal);
+				if (penetration <= 0) continue;
+			}
+			position += penetration * normal;
+			auto velocity = v.segment<3>(j);
+			const ScalarType inward_speed = velocity.dot(normal);
+			if (inward_speed < 0) {
+				const EigenVector3 normal_velocity = inward_speed * normal;
+				velocity = tangent_factor * (velocity - normal_velocity) - restitution * normal_velocity;
+			}
+		}
+	}
+}
+
 void Simulation::collisionPostProcessCS(VectorX& x, VectorX& v)
 {
 	if (!m_processing_collision || !m_scene || m_scene->IsEmpty())
 	{
+		return;
+	}
+
+	if (GenPDGetExperimentVariant() == GENPD_VARIANT_CPU_FR) {
+		ResolveFRReferenceContacts(m_scene->GetPrimitives(), x, v, m_restitution_coefficient, m_friction_coefficient);
 		return;
 	}
 
@@ -2128,7 +2183,7 @@ bool Simulation::shouldUseCS2GpuState()
 		return false;
 	}
 
-	if (m_step_mode || m_animation_enable_swinging || m_selected_handle_id >= 0 || m_selected_attachment_constraint != NULL)
+	if (m_step_mode || (m_animation_enable_swinging && !GenPDUsesFRProtocol()) || m_selected_handle_id >= 0 || m_selected_attachment_constraint != NULL)
 	{
 		return false;
 	}
@@ -2595,9 +2650,9 @@ void Simulation::Reset()
 #endif
 }
 
-void Simulation::UpdateAnimation(const int fn)
+void Simulation::UpdateAnimation(const int fn, bool drive_attachments)
 {
-	if (m_animation_enable_swinging)
+	if (m_animation_enable_swinging || drive_attachments)
 	{
 		int swing_num = 0;
 		ScalarType swing_step = m_animation_swing_amp / m_animation_swing_half_period;
@@ -3087,7 +3142,7 @@ static std::ofstream quality_profile_file;
 		extended_profile_file.open(extended_profile_path.c_str(), std::ios::out | std::ios::trunc);
 		if (extended_profile_file.is_open())
 		{
-			extended_profile_file << "frame,frame_valid,termination_reason,converged,exploded,iterations,gradient_norm,gradient_dot_descent,gradient_norm_sampled,max_position,objective_energy,cs_full_ls,cs_skip_ls,cs_unit_accepts,ncg_restarts,armijo_rejections,armijo_failures,armijo_fallbacks,accepted_candidate_sum,accepted_candidate_count,line_search_decisions_profiled,adaptive_history_uses,adaptive_history_resets,adaptive_first_batch_accepts,adaptive_second_batch_accepts,adaptive_candidate_evaluations,adaptive_batch_count\n";
+			extended_profile_file << "frame,frame_valid,termination_reason,converged,exploded,iterations,gradient_norm,gradient_dot_descent,gradient_norm_sampled,max_position,objective_energy,cs_full_ls,cs_skip_ls,cs_unit_accepts,ncg_restarts,armijo_rejections,armijo_failures,armijo_fallbacks,accepted_candidate_sum,accepted_candidate_count,line_search_decisions_profiled,adaptive_history_uses,adaptive_history_resets,adaptive_first_batch_accepts,adaptive_second_batch_accepts,adaptive_candidate_evaluations,adaptive_batch_count,fr_direction_updates,fr_effective_updates,fr_stop_reason\n";
 			extended_profile_file.flush();
 		}
 		if (m_profile_line_search_decisions)
@@ -3197,7 +3252,11 @@ initialized = true;
 << g_cs_profile_adaptive_first_batch_accepts << ","
 << g_cs_profile_adaptive_second_batch_accepts << ","
 << g_cs_profile_adaptive_candidate_evaluations << ","
-<< g_cs_profile_adaptive_batch_count << "\n";
+<< g_cs_profile_adaptive_batch_count << ","
+			<< m_fr_direction_updates << ","
+			<< (GenPDUsesFRProtocol() && m_profile_line_search_decisions ? static_cast<int>(m_fr_effective_updates) : -1) << ","
+			<< (!GenPDUsesFRProtocol() ? "na" : m_last_profile_termination_reason != "none" ? m_last_profile_termination_reason :
+				m_last_profile_converged ? "gradient" : m_fr_line_search_failed ? "search_failed" : "budget") << "\n";
 		extended_profile_file.flush();
 	}
 
@@ -5004,11 +5063,15 @@ void Simulation::integrateImplicitMethod()
 	ti.Tic();
 
 	unsigned int iteration_budget = m_iterations_per_frame;
-	if (use_cs_ncg && m_mesh && m_mesh->m_vertices_number >= kCSLargeClothVertexThreshold)
+	if (!GenPDUsesFRProtocol() && use_cs_ncg && m_mesh && m_mesh->m_vertices_number >= kCSLargeClothVertexThreshold)
 	{
 		iteration_budget = 10;//std::min<unsigned int>(iteration_budget, kCSLargeClothIterationCap);
 	}
 	g_cs_active_iteration_budget = iteration_budget;
+	m_fr_direction_updates = 0;
+	m_fr_effective_updates = 0;
+	m_fr_line_search_failed = false;
+	m_fr_objective = std::numeric_limits<ScalarType>::quiet_NaN();
 	g_cs_gpu_state_active_frame = use_cs_gpu_state;
 
 	if (use_gpu_xpbd && use_cs_gpu_state)
@@ -5048,7 +5111,9 @@ void Simulation::integrateImplicitMethod()
 			}
 			else
 			{
-				converge = performNCG(x, beta, gradient_dir, descent_dir);
+				converge = GenPDGetExperimentVariant() == GENPD_VARIANT_CPU_FR
+					? performCPUFR(x, gradient_dir, descent_dir)
+					: performNCG(x, beta, gradient_dir, descent_dir);
 			}
 
 			break;
@@ -5081,6 +5146,28 @@ void Simulation::integrateImplicitMethod()
 	else
 	{
 		m_current_iteration = iteration_budget;
+	}
+
+	const double fr_tolerance = GenPDFRSettings().gradient_tolerance;
+	const bool sample_fr_residual = GenPDUsesFRProtocol() && (m_profile_line_search_decisions || fr_tolerance > 0);
+	ScalarType fr_residual = 0;
+	if (sample_fr_residual) {
+		if (use_cs_ncg) {
+			glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+			readCSStatsFromGPU(true);
+			const ScalarType last_slope = m_cs_gradient_dot_descent;
+			dispatchCSGradient(false, false);
+			updateCSStats(false);
+			glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+			readCSStatsFromGPU(true);
+			fr_residual = std::sqrt(m_cs_gradient_norm_sq);
+			m_cs_gradient_dot_descent = last_slope;
+		} else {
+			if (fr_tolerance == 0) evaluateGradient(x, gradient_dir);
+			fr_residual = gradient_dir.norm();
+		}
+		if (!std::isfinite(fr_residual)) m_last_profile_termination_reason = "nonfinite";
+		converge = fr_tolerance > 0 && fr_residual < fr_tolerance;
 	}
 
 	TimerWrapper getD;
@@ -5188,8 +5275,8 @@ void Simulation::integrateImplicitMethod()
 	g_lbfgs_timer.TocAndReport("L-BFGS overhead", m_verbose_show_converge, TIMER_OUTPUT_MILLISECONDS);
 
 	m_last_profile_used_cs_ncg = use_cs_ncg;
-	m_last_profile_converged = converge;
-	m_last_profile_ncg_restarts = use_cs_ncg ? m_cs_ncg_restart_count : 0u;
+	m_last_profile_converged = converge && m_last_profile_termination_reason == "none" && !m_fr_line_search_failed;
+	m_last_profile_ncg_restarts = (use_cs_ncg || GenPDUsesFRProtocol()) ? m_cs_ncg_restart_count : 0u;
 	m_last_profile_iterations = m_current_iteration;
 	m_last_profile_front_ms = myti.DurationInSeconds() * 1000.0;
 	m_last_profile_transfer_ms = transtime.DurationInSeconds() * 1000.0;
@@ -5202,7 +5289,10 @@ void Simulation::integrateImplicitMethod()
 	m_last_profile_optimization_ms = t_optimization.DurationInSeconds() * 1000.0;
 	m_last_profile_position_stats_ms = position_stats_ms;
 	m_last_profile_step_size = m_ls_step_size;
-	if (use_cs_ncg || xpbd_executed)
+	if (GenPDUsesFRProtocol()) {
+		m_last_profile_objective_energy = m_fr_objective;
+	}
+	else if (use_cs_ncg || xpbd_executed)
 	{
 		m_last_profile_objective_energy = g_cs_prefetched_energy_valid ? m_ls_prefetched_energy : 0.0;
 	}
@@ -5221,10 +5311,12 @@ void Simulation::integrateImplicitMethod()
 			m_last_profile_objective_energy = 0.0;
 		}
 	}
-	m_last_profile_gradient_norm_sampled = (use_cs_ncg && !use_cs_gpu_state) || (!use_cs_ncg && !xpbd_executed);
+	m_last_profile_gradient_norm_sampled = GenPDUsesFRProtocol() ? sample_fr_residual :
+		((use_cs_ncg && !use_cs_gpu_state) || (!use_cs_ncg && !xpbd_executed));
 	m_last_profile_gradient_norm = m_last_profile_gradient_norm_sampled
 		? ((use_cs_ncg && !use_cs_gpu_state) ? std::sqrt(std::max<ScalarType>(0.0, m_cs_gradient_norm_sq)) : gradient_dir.norm())
 		: 0.0;
+	if (sample_fr_residual) m_last_profile_gradient_norm = fr_residual;
 	m_last_profile_max_displacement = max_displacement;
 	m_last_profile_max_position = max_position;
 
@@ -5246,6 +5338,10 @@ void Simulation::integrateImplicitMethod()
 	if (!used_gpu_state_update)
 	{
 		updatePosAndVel(x);
+		if (GenPDUsesFRProtocol()) {
+			dampVelocity();
+			m_cs_skip_cpu_damping_once = true;
+		}
 	}
 
 	update.Toc();
@@ -5351,10 +5447,18 @@ bool Simulation::performncg(VectorX& x)
 
 bool Simulation::performNCG_CS2(VectorX& x, ScalarType& beta, VectorX& gradient_dir, VectorX& descent_dir)
 {
-	if (m_cs_gradient_norm_sq < EPSILON * EPSILON)
-	{
-		return true;
+	const bool fr = GenPDGetExperimentVariant() == GENPD_VARIANT_GPU_FR;
+	const double tol = GenPDFRSettings().gradient_tolerance;
+	if (fr && tol > 0) {
+		glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+		readCSStatsFromGPU(true);
+		if (!std::isfinite(m_cs_gradient_norm_sq)) {
+			m_last_profile_termination_reason = "nonfinite";
+			return true;
+		}
+		if (m_cs_gradient_norm_sq < tol * tol) return true;
 	}
+	if (!fr && m_cs_gradient_norm_sq < EPSILON * EPSILON) return true;
 
 	TimerWrapper t_linesearch;
 	t_linesearch.Tic();
@@ -5380,6 +5484,13 @@ bool Simulation::performNCG_CS2(VectorX& x, ScalarType& beta, VectorX& gradient_
 		size_location = glGetUniformLocation(computeX_program, "size");
 	}
 	glUniform1ui(size_location, static_cast<GLuint>(gradient_dir.size()));
+	const bool audit = fr && m_profile_line_search_decisions;
+	glUniform1i(glGetUniformLocation(computeX_program, "audit_changed"), audit);
+	if (audit) {
+		const GLuint zero = 0;
+		glBindBuffer(GL_SHADER_STORAGE_BUFFER, fixededgesID);
+		glBufferSubData(GL_SHADER_STORAGE_BUFFER, 6 * sizeof(float), sizeof(zero), &zero);
+	}
 	++g_cs_profile_xupdate_dispatches;
 	const bool profile_xupdate_gpu = !g_cs_gpu_state_active_frame;
 	if (profile_xupdate_gpu)
@@ -5396,10 +5507,14 @@ bool Simulation::performNCG_CS2(VectorX& x, ScalarType& beta, VectorX& gradient_
 	t_xupdate.Report("t_xupdate", m_verbose_show_optimization_time);
 	g_cs_profile_xupdate_ms += t_xupdate.DurationInSeconds() * 1000.0;
 
-	if (m_current_iteration + 1u >= g_cs_active_iteration_budget)
-	{
-		return false;
+	if (audit) {
+		GLuint changed = 0;
+		glBindBuffer(GL_SHADER_STORAGE_BUFFER, fixededgesID);
+		glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 6 * sizeof(float), sizeof(changed), &changed);
+		++g_cs_profile_host_readbacks;
+		m_fr_effective_updates += changed != 0;
 	}
+	if (m_current_iteration + 1u >= g_cs_active_iteration_budget) return false;
 
 	TimerWrapper t_gradstats;
 	t_gradstats.Tic();
@@ -5422,7 +5537,9 @@ bool Simulation::performNCG_CS2(VectorX& x, ScalarType& beta, VectorX& gradient_
 	}
 	glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 14, fixededgesID);
 	glUniform1f(beta_location, 0.0f);
-	glUniform1i(descent_mode_location, 1);
+	const bool direct = UseDirectFRDerivative();
+	glUniform1i(descent_mode_location, direct ? 3 : 1);
+	if (fr) ++m_fr_direction_updates;
 	g_cs_profile_descent_dispatches += 2u;
 	const bool profile_descent_gpu = !g_cs_gpu_state_active_frame;
 	if (profile_descent_gpu)
@@ -5433,6 +5550,27 @@ bool Simulation::performNCG_CS2(VectorX& x, ScalarType& beta, VectorX& gradient_
 	glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
 	glUniform1i(descent_mode_location, 2);
 	glDispatchCompute((descent_dir.size() + 255) / 256, 1, 1);
+	if (direct) {
+		glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+		const GLuint groups = ComputeCSGradientGroupCount(m_mesh->m_vertices_number);
+		glUseProgram(colliEnergy_program);
+		const GLint mode = glGetUniformLocation(colliEnergy_program, "statistic_mode");
+		glUniform1i(mode, 2);
+		glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 10, testID);
+		glDispatchCompute(groups, 1, 1);
+		glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+		++g_cs_profile_stats_dispatches;
+		glUniform1i(mode, 0);
+		DispatchCSReduction(compute_program, testID, fixededgesID, groups, 1u, false, false, 1u);
+		glUseProgram(descent_program);
+		glUniform1i(descent_mode_location, 4);
+		glDispatchCompute(1, 1, 1);
+		glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+		glUniform1i(descent_mode_location, 5);
+		glDispatchCompute((descent_dir.size() + 255) / 256, 1, 1);
+		glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+		g_cs_profile_descent_dispatches += 2u;
+	}
 	if (profile_descent_gpu)
 	{
 		EndCSGpuTimer(g_cs_profile_descent_query_pending);
@@ -5644,6 +5782,73 @@ bool Simulation::performNCG_CS2(VectorX& x, ScalarType& beta, VectorX& gradient_
 //		return false;
 //
 //}
+
+bool Simulation::performCPUFR(VectorX& x, VectorX& gradient, VectorX& direction)
+{
+	const ScalarType norm_sq = gradient.squaredNorm();
+	const double tol = GenPDFRSettings().gradient_tolerance;
+	if (!std::isfinite(norm_sq)) {
+		m_last_profile_termination_reason = "nonfinite";
+		return true;
+	}
+	if (tol > 0 && norm_sq < tol * tol) return true;
+	ScalarType slope = gradient.dot(direction);
+	if (!std::isfinite(slope) || slope >= 0) {
+		direction = -gradient;
+		slope = -norm_sq;
+		++m_cs_ncg_restart_count;
+	}
+	m_cs_gradient_dot_descent = slope;
+	const ScalarType base = evaluateEnergy(x);
+	m_fr_objective = base;
+	ScalarType step = 1;
+	VectorX trial(x.size());
+	bool accepted = false;
+	++g_cs_profile_full_linesearch_calls;
+	unsigned int j = 0;
+	for (; j <= 6u * m_batched_ls_k; ++j, step *= m_ls_beta) {
+		trial = x + step * direction;
+		const ScalarType value = evaluateEnergy(trial);
+		if (std::isfinite(value) && value <= base + m_ls_alpha * step * slope) {
+			m_fr_objective = value;
+			accepted = true;
+			break;
+		}
+	}
+	m_ls_step_size = accepted ? step : 0;
+	if (m_profile_line_search_decisions) {
+		g_cs_profile_armijo_rejections += j;
+		if (j > 0) ++g_cs_profile_armijo_fallbacks;
+		if (accepted) {
+			++g_cs_profile_accepted_candidate_count;
+			g_cs_profile_accepted_candidate_sum += j;
+			if (j == 0) ++g_cs_profile_unit_step_accepts;
+		}
+	}
+	if (!accepted) {
+		m_fr_line_search_failed = true;
+		++g_cs_profile_armijo_failures;
+	} else {
+		if (m_profile_line_search_decisions && (trial.array() != x.array()).any())
+			++m_fr_effective_updates;
+		x.swap(trial);
+	}
+	if (m_current_iteration + 1u >= g_cs_active_iteration_budget && tol == 0) return false;
+	evaluateGradient(x, gradient);
+	const ScalarType next_norm_sq = gradient.squaredNorm();
+	if (!std::isfinite(next_norm_sq)) {
+		m_last_profile_termination_reason = "nonfinite";
+		return true;
+	}
+	if (tol > 0 && next_norm_sq < tol * tol) return true;
+	if (m_current_iteration + 1u < g_cs_active_iteration_budget) {
+		const ScalarType beta = norm_sq > 1e-20 ? next_norm_sq / norm_sq : 0;
+		if (beta == 0) direction = -gradient;
+		else direction = -gradient + beta * direction;
+		++m_fr_direction_updates;
+	}
+	return false;
+}
 
 bool Simulation::performNCG(VectorX& x, ScalarType& beta, VectorX& gradient_dir, VectorX& descent_dir)
 {
@@ -7103,23 +7308,26 @@ ScalarType Simulation::lineSearchCSSerial(const VectorX& x, const VectorX& gradi
 	};
 
 	++g_cs_profile_full_linesearch_calls;
-	const ScalarType current_energy = g_cs_prefetched_energy_valid ? m_ls_prefetched_energy : evaluate_candidate_energy(0.0);
+	const bool fr = GenPDUsesFRProtocol();
+	const ScalarType current_energy = !fr && g_cs_prefetched_energy_valid ? m_ls_prefetched_energy : evaluate_candidate_energy(0.0);
 	readCSStatsFromGPU(true);
 	ScalarType step = 1.0;
 	ScalarType accepted_energy = current_energy;
 	bool accepted = false;
 	unsigned int rejected_candidates = 0u;
-	while (step > 1e-5)
+	while (fr ? rejected_candidates <= 6u * base_K : step > 1e-5)
 	{
 		const ScalarType candidate_energy = evaluate_candidate_energy(step);
 		const ScalarType armijo_rhs = current_energy + m_ls_alpha * step * m_cs_gradient_dot_descent;
-		if (candidate_energy < armijo_rhs)
+		if (fr ? (std::isfinite(candidate_energy) && candidate_energy <= armijo_rhs) : candidate_energy < armijo_rhs)
 		{
 			accepted = true;
 			accepted_energy = candidate_energy;
 			if (m_profile_line_search_decisions)
 			{
 				++g_cs_profile_accepted_candidate_count;
+				if (fr && rejected_candidates > 0) ++g_cs_profile_armijo_fallbacks;
+				if (fr && rejected_candidates == 0) ++g_cs_profile_unit_step_accepts;
 				g_cs_profile_accepted_candidate_sum += rejected_candidates;
 				g_cs_profile_armijo_rejections += rejected_candidates;
 			}
@@ -7135,10 +7343,15 @@ ScalarType Simulation::lineSearchCSSerial(const VectorX& x, const VectorX& gradi
 		{
 			++g_cs_profile_armijo_failures;
 			g_cs_profile_armijo_rejections += rejected_candidates;
+			if (fr) ++g_cs_profile_armijo_fallbacks;
 		}
 	}
 
 	m_ls_step_size = step;
+	if (fr) {
+		m_fr_objective = accepted_energy;
+		m_fr_line_search_failed |= !accepted;
+	}
 	m_ls_prefetched_energy = accepted_energy;
 	g_cs_prefetched_energy_valid = accepted;
 	g_cs_unit_step_shortcut_budget = 0;
@@ -7174,7 +7387,10 @@ ScalarType Simulation::lineSearch_CS(const VectorX& x, const VectorX& gradient_d
 		li_test = true;
 	}*/
 
-	const bool gpu_resident_line_search = g_cs_gpu_state_active_frame;
+	const bool fr = GenPDGetExperimentVariant() == GENPD_VARIANT_GPU_FR;
+	const bool host_batch = fr && GenPDFRSettings().line_search == FRLineSearch::HostBatch;
+	const bool gpu_resident_line_search = g_cs_gpu_state_active_frame && !host_batch;
+	if (fr) g_cs_prefetched_energy_valid = false;
 	// The CPU-controlled path evaluates Armijo every iteration. Reusing a prior
 	// unit step changes the accepted NCG trajectory and can lose descent.
 	g_cs_unit_step_shortcut_budget = 0;
@@ -7436,7 +7652,7 @@ ScalarType Simulation::lineSearch_CS(const VectorX& x, const VectorX& gradient_d
 }
 if (gpu_resident_line_search)
 	{
-		const unsigned int accepted_shortcut_budget =
+		const unsigned int accepted_shortcut_budget = fr && GenPDFRSettings().line_search != FRLineSearch::ReuseUnit ? 0u :
 			(m_mesh && m_mesh->m_vertices_number >= kCSLargeClothVertexThreshold)
 			? kCSLargeClothUnitStepShortcutBudget
 			: kCSUnitStepShortcutBudget;
@@ -7530,14 +7746,24 @@ if (gpu_resident_line_search)
 
 		configure_choose_final(0, 1, 0, 0u, 1u, 0u, fallback_K, static_cast<float>(m_ls_beta));
 		glDispatchCompute(1, 1, 1);
-		glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-		if (m_profile_line_search_decisions)
+		glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+		if (m_profile_line_search_decisions || (fr && GenPDFRSettings().gradient_tolerance > 0))
 		{
 			CSLineSearchResultGPU decision = {};
 			if (ReadCSLineSearchResult(ResultID, decision))
 			{
-				RecordCSLineSearchDecision(decision, static_cast<unsigned int>(fallback_K));
-				if (decision.accepted != 0 && decision.step >= 0.999f)
+				m_ls_step_size = decision.step;
+				if (fr) {
+					m_fr_line_search_failed |= decision.accepted == 0;
+					m_fr_objective = decision.chosen_i == -2 ? std::numeric_limits<ScalarType>::quiet_NaN() : decision.accepted_energy;
+				}
+				if (decision.chosen_i == -2) {
+					++g_cs_profile_skipped_linesearch_calls;
+					--g_cs_profile_full_linesearch_calls;
+				} else if (m_profile_line_search_decisions) {
+					RecordCSLineSearchDecision(decision, static_cast<unsigned int>(fallback_K));
+				}
+				if (decision.chosen_i != -2 && decision.accepted != 0 && decision.step >= 0.999f)
 				{
 					++g_cs_profile_unit_step_accepts;
 				}
@@ -7545,6 +7771,7 @@ if (gpu_resident_line_search)
 			else
 			{
 				++g_cs_profile_armijo_failures;
+				if (fr) m_last_profile_termination_reason = "nonfinite";
 			}
 		}
 
@@ -7554,7 +7781,7 @@ if (gpu_resident_line_search)
 
 		g_cs_unit_step_shortcut_budget = 0;
 		g_cs_prefetched_energy_valid = false;
-		m_ls_step_size = 1.0f;
+		if (!m_profile_line_search_decisions && !(fr && GenPDFRSettings().gradient_tolerance > 0)) m_ls_step_size = fr ? -1.0f : 1.0f;
 		return m_ls_step_size;
 	}
 	EnsureFloatScratchBuffer(testID, test_, static_cast<std::size_t>(fallback_K) * max_partial_group_count);
@@ -7608,7 +7835,7 @@ if (gpu_resident_line_search)
 	readCSStatsFromGPU(true);
 
 	const ScalarType armijo_rhs = current_objective_value + m_ls_alpha * m_cs_gradient_dot_descent;
-	if (candidate_energy <= armijo_rhs)
+	if (std::isfinite(candidate_energy) && candidate_energy <= armijo_rhs)
 	{
 		m_ls_prefetched_energy = candidate_energy;
 		g_cs_prefetched_energy_valid = true;
@@ -7619,6 +7846,7 @@ if (gpu_resident_line_search)
 			++g_cs_profile_accepted_candidate_count;
 		}
 		m_ls_step_size = 1.0f;
+		if (host_batch) m_fr_objective = candidate_energy;
 		UploadCSLineSearchResult(ResultID, m_ls_step_size, 0, 1, m_ls_prefetched_energy);
 		return m_ls_step_size;
 	}
@@ -7639,6 +7867,36 @@ if (gpu_resident_line_search)
 	glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 	DispatchCSReduction(compute_program, testID, energyID, max_partial_group_count, static_cast<GLuint>(fallback_K));
 
+	if (host_batch) {
+		// Read only objective scalars. All positions, directions and trial evaluations stay resident.
+		std::vector<float> energies(fallback_K);
+		glBindBuffer(GL_SHADER_STORAGE_BUFFER, energyID);
+		glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, energies.size() * sizeof(float), energies.data());
+		++g_cs_profile_host_readbacks;
+		ScalarType step = m_ls_beta;
+		CSLineSearchResultGPU decision = {};
+		decision.chosen_i = -1;
+		decision.accepted_energy = static_cast<float>(current_objective_value);
+		for (int j = 0; j < fallback_K; ++j, step *= m_ls_beta) {
+			if (std::isfinite(energies[j]) && energies[j] <= current_objective_value + m_ls_alpha * step * m_cs_gradient_dot_descent) {
+				decision.chosen_i = j;
+				decision.accepted = 1;
+				decision.step = static_cast<float>(step);
+				decision.accepted_energy = energies[j];
+				break;
+			}
+		}
+		m_ls_step_size = decision.step;
+		m_fr_line_search_failed |= decision.accepted == 0;
+		m_fr_objective = decision.accepted_energy;
+		UploadCSLineSearchResult(ResultID, decision.step, decision.chosen_i, decision.accepted, decision.accepted_energy);
+		if (m_profile_line_search_decisions) RecordCSLineSearchDecision(decision, fallback_K);
+		comp_params.K = base_K;
+		comp_params.t0 = 1.0f;
+		glBindBuffer(GL_UNIFORM_BUFFER, pUBO);
+		glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(comp_params), &comp_params);
+		return m_ls_step_size;
+	}
 	glUseProgram(choose_final_program);
 	static GLint final_current_energy_location = -1;
 	static GLint final_gradient_dot_location = -1;

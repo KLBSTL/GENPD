@@ -32,11 +32,17 @@ layout(std430, binding = 6) readonly buffer LineSearchResult {
     float accepted_energy;
 };
 
+// Word 6 shares the statistics SSBO; only diagnostic launches read the changed flag.
+layout(std430, binding = 14) buffer UpdateAudit { uint stats_words[]; };
+uniform int audit_changed;
 uniform uint size;
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx < size) {
-        x_pos[idx] += d[idx] * step;
+    if (idx < size && step > 0.0) {
+        float before = x_pos[idx];
+        float after = before + d[idx] * step;
+        x_pos[idx] = after;
+        if (audit_changed != 0 && before != after) atomicOr(stats_words[6], 1u);
     }
 }

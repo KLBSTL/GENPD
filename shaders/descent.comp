@@ -35,13 +35,31 @@ uniform int update_mode;
 void main() {
     uint idx = gl_GlobalInvocationID.x;
 
-    if (update_mode == 1) {
+    // Direct mode computes beta, writes the candidate vector, then tests its reduced dot.
+    if (update_mode == 4) {
+        if (idx == 0u && (isnan(stats[1]) || isinf(stats[1]) || stats[1] >= 0.0)) {
+            stats[1] = -stats[0];
+            stats[4] = 0.0;
+            stats[5] += 1.0;
+        }
+        return;
+    }
+    if (update_mode == 5) {
+        if (stats[4] == 0.0 && idx < uint(gradient_size)) d[idx] = -gradient[idx];
+        return;
+    }
+    if (update_mode == 1 || update_mode == 3) {
         if (idx == 0u) {
             stats[3] += 1.0;
             float new_norm_sq = stats[0];
             float gradient_dot_old_descent = stats[1];
             float old_norm_sq = stats[2];
             float beta_gpu = (old_norm_sq > 1e-20) ? (new_norm_sq / old_norm_sq) : 0.0;
+            if (update_mode == 3) {
+                stats[2] = new_norm_sq;
+                stats[4] = beta_gpu;
+                return;
+            }
             float new_gradient_dot_descent = -new_norm_sq + beta_gpu * gradient_dot_old_descent;
             bool restart = false;
             if (_pad0 == 1 && _pad1 > 0) {
@@ -66,7 +84,7 @@ void main() {
             d[idx] = -gradient[idx];
         } else {
             float beta_value = (update_mode == 2) ? stats[4] : beta_k;
-            d[idx] = -gradient[idx] + beta_value * d[idx];
+            d[idx] = beta_value == 0.0 ? -gradient[idx] : -gradient[idx] + beta_value * d[idx];
         }
     }
 

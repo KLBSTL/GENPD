@@ -33,6 +33,8 @@ layout(std430, binding = 10) buffer ScratchBuffer {
     float scratch[];
 };
 
+// 0: joint norm and old-direction dot; 1: norm only; 2: current-direction dot only.
+uniform int statistic_mode;
 shared vec2 partial_stats[256];
 
 void main() {
@@ -45,9 +47,8 @@ void main() {
     uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
     for (uint idx = start; idx < uint(gradient_size); idx += stride) {
         float g = gradient[idx];
-        float dir = d[idx];
-        local_norm_sq += g * g;
-        local_dot += g * dir;
+        if (statistic_mode != 2) local_norm_sq += g * g;
+        if (statistic_mode != 1) local_dot += g * d[idx];
     }
 
     partial_stats[tid] = vec2(local_norm_sq, local_dot);
@@ -61,7 +62,8 @@ void main() {
     }
 
     if (tid == 0u) {
-        scratch[partial_index] = partial_stats[0].x;
-        scratch[gl_NumWorkGroups.x + partial_index] = partial_stats[0].y;
+        scratch[partial_index] = statistic_mode == 2 ? partial_stats[0].y : partial_stats[0].x;
+        if (statistic_mode == 0)
+            scratch[gl_NumWorkGroups.x + partial_index] = partial_stats[0].y;
     }
 }

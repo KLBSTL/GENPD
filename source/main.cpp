@@ -272,6 +272,7 @@ int main(int argc, char ** argv)
 #endif
 
     glutCreateWindow("Mass-Spring System Simulation T.L.");
+    if (g_benchmark_hide_window) glutHideWindow();
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     glutInitWindowSize(g_screen_width, g_screen_height);
@@ -294,6 +295,27 @@ int main(int argc, char ** argv)
 		std::cerr << "Warning: cannot set solver-variant metadata environment." << std::endl;
 	}
 std::cout << "GenPD solver variant: " << GenPDExperimentVariantName() << std::endl;
+if (GenPDUsesFRProtocol())
+{
+    g_simulation->ConfigureFletcherReeves();
+    if (g_cli_armijo_beta <= 0) g_cli_armijo_beta = static_cast<ScalarType>(0.5);
+    if (g_cli_batched_ls_k == 0) g_cli_batched_ls_k = 4;
+    if (g_cli_batched_ls_k > 256) {
+        std::cerr << "FR batch parameter must be in [1,256]." << std::endl;
+        exit(EXIT_FAILURE);
+    }
+    if (!g_cli_ncg_restart_mode.empty() && g_cli_ncg_restart_mode != "non-descent") {
+        std::cerr << "The matched FR protocol uses non-descent restart." << std::endl;
+        exit(EXIT_FAILURE);
+    }
+    g_cli_ncg_restart_mode = "non-descent";
+#ifdef HIGH_PRECISION
+    if (GenPDGetExperimentVariant() == GENPD_VARIANT_GPU_FR) {
+        std::cerr << "gpu-fr requires a single-precision build; use cpu-fr for the FP64 reference." << std::endl;
+        exit(EXIT_FAILURE);
+    }
+#endif
+}
 if (GenPDExperimentUsesAdaptiveLineSearch() && g_cli_batched_ls_k == 0)
 {
     g_simulation->SetBatchedLineSearchK(4u);
@@ -673,7 +695,7 @@ void timeout(int value)
 		g_simulation->AnimateHandle(g_current_frame);
 		if (g_benchmark_swing_attachments)
 		{
-			g_simulation->UpdateAnimation(g_current_frame);
+			g_simulation->UpdateAnimation(g_current_frame, GenPDUsesFRProtocol());
 		}
 
 		//g_global_timer.Tic();
@@ -1078,6 +1100,39 @@ void parse_command_line(int argc, char** argv)
         {
             g_cli_cloth_height = parse_positive_int(argv[++i], g_cli_cloth_height);
         }
+        else if (arg == "--fr-line-search" && i + 1 < argc)
+        {
+            const std::string value = argv[++i];
+            auto& mode = GenPDFRSettings().line_search;
+            if (value == "serial") mode = FRLineSearch::Serial;
+            else if (value == "host-batch") mode = FRLineSearch::HostBatch;
+            else if (value == "device-batch") mode = FRLineSearch::DeviceBatch;
+            else if (value == "reuse-unit") mode = FRLineSearch::ReuseUnit;
+            else { std::cerr << "Invalid FR line search: " << value << std::endl; exit(EXIT_FAILURE); }
+        }
+        else if (arg == "--fr-derivative" && i + 1 < argc)
+        {
+            const std::string value = argv[++i];
+            if (value != "direct" && value != "reconstructed") {
+                std::cerr << "Invalid FR derivative: " << value << std::endl; exit(EXIT_FAILURE);
+            }
+            GenPDFRSettings().direct_derivative = value == "direct";
+        }
+        else if (arg == "--fr-assembly" && i + 1 < argc)
+        {
+            const std::string value = argv[++i];
+            auto& mode = GenPDFRSettings().assembly;
+            if (value == "scatter") mode = FRAssembly::Scatter;
+            else if (value == "gather") mode = FRAssembly::Gather;
+            else if (value == "fused") mode = FRAssembly::FusedGather;
+            else { std::cerr << "Invalid FR assembly: " << value << std::endl; exit(EXIT_FAILURE); }
+        }
+        else if (arg == "--fr-gradient-tolerance" && i + 1 < argc)
+        {
+            const double tolerance = parse_positive_scalar(argv[++i], -1);
+            if (!(tolerance > 0)) { std::cerr << "Expected a positive gradient tolerance." << std::endl; exit(EXIT_FAILURE); }
+            GenPDFRSettings().gradient_tolerance = tolerance;
+        }
         else if (arg == "--batched-ls-k" && i + 1 < argc)
         {
             g_cli_batched_ls_k = parse_positive_int(argv[++i], g_cli_batched_ls_k);
@@ -1208,7 +1263,12 @@ void parse_command_line(int argc, char** argv)
                 << "  --cloth-dimension N         Override square cloth resolution for this run.\n"
                 << "  --cloth-width N             Override cloth grid width.\n"
                 << "  --cloth-height N            Override cloth grid height.\n"
-                << "  --batched-ls-k N            Set batched Armijo candidate count.\n"
+                << "  --solver-variant cpu-fr|gpu-fr  Matched Fletcher-Reeves protocol; default fixed budget, K=4.\n"
+                << "  --fr-assembly MODE          gpu-fr: scatter | gather | fused (default).\n"
+                << "  --fr-derivative MODE        gpu-fr: direct | reconstructed (default).\n"
+                << "  --fr-line-search MODE       gpu-fr: serial | host-batch | device-batch (default) | reuse-unit.\n"
+                << "  --fr-gradient-tolerance T   Enable gradient convergence checks (GPU reads solver statistics).\n"
+                << "  --batched-ls-k N            FR fallback depth is 6*N after the unit step.\n"
                 << "  --armijo-beta FLOAT         Set Armijo backtracking factor in (0,1).\n"
                 << "  --adaptive-ls-history MODE  none | iteration | frame (default frame).\n"
                 << "  --ncg-restart-mode MODE     none | periodic | non-descent.\n"

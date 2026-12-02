@@ -132,7 +132,7 @@ void main() {
 
     float local_norm_sq = dot(gradient_value, gradient_value);
     float local_dot = 0.0;
-    if (vertex_index < uint(vertex_size)) {
+    if (write_stats == 1 && vertex_index < uint(vertex_size)) {
         uint base = vertex_index * 3u;
         local_dot = gradient_value.x * d[base] + gradient_value.y * d[base + 1u] + gradient_value.z * d[base + 2u];
     }
@@ -149,6 +149,6 @@ void main() {
 
     if (tid == 0u) {
         scratch[gl_WorkGroupID.x] = partial_stats[0].x;
-        scratch[gl_NumWorkGroups.x + gl_WorkGroupID.x] = partial_stats[0].y;
+        if (write_stats == 1) scratch[gl_NumWorkGroups.x + gl_WorkGroupID.x] = partial_stats[0].y;
     }
 }

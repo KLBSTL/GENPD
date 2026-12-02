@@ -172,7 +172,7 @@ public:
 	virtual ~Simulation();
 
 	void Reset();
-	void UpdateAnimation(const int fn);
+	void UpdateAnimation(const int fn, bool drive_attachments = false);
 	void Update();
 	void Draw(const VBO& vbos);
 	void LogFrameProfile(unsigned int frame, ScalarType fps_average, ScalarType fps_instant);
@@ -271,6 +271,12 @@ inline unsigned int IterationsPerFrame() const { return m_iterations_per_frame; 
 	bool VerifyCSGradient(const std::string& output_dir);
 	bool VerifyAdaptiveLineSearchHistoryInvalidation(const std::string& output_dir);
 	void SetBatchedLineSearchK(unsigned int candidate_count);
+	void ConfigureFletcherReeves() {
+		m_integration_method = INTEGRATION_IMPLICIT_EULER;
+		m_optimization_method = OPTIMIZATION_METHOD_NCG;
+		m_enable_line_search = true;
+		m_ls_alpha = static_cast<ScalarType>(0.03);
+	}
 	void SetArmijoBeta(ScalarType beta);
 	void SetAdaptiveLineSearchHistoryMode(AdaptiveLineSearchHistoryMode mode);
 	void SetNCGRestart(NCGRestartMode mode, unsigned int period);
@@ -1240,6 +1246,11 @@ private:
 bool performGPUXPBD(VectorX& x, bool use_gpu_resident_state);
 	void LogXPBDEnergyAudit(unsigned int frame);
 	ScalarType evaluatePotentialEnergyCS(const VectorX& x);
+	bool performCPUFR(VectorX& x, VectorX& gradient, VectorX& direction);
+	unsigned int m_fr_direction_updates = 0;
+	unsigned int m_fr_effective_updates = 0;
+	bool m_fr_line_search_failed = false;
+	ScalarType m_fr_objective = 0;
 	bool performNCG(VectorX& x, ScalarType& beta, VectorX& gradient_dir, VectorX& descent_dir);
 	bool performNCG_LBFGS(VectorX& x, ScalarType& beta, VectorX& gradient_dir, VectorX& descent_dir);
 	void LBFGSKernelLinearSolve(VectorX& r, VectorX gf_k, ScalarType scaled_identity_constant);

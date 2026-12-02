@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <type_traits>
 
 #include "runtime_paths.h"
 
@@ -100,13 +101,26 @@ bool GenPDReadReferenceCheckpoint(
 	}
 
 	if (version != kReferenceVersion || stored_frame != frame
-		|| scalar_bytes != sizeof(ScalarType) || element_count == 0u)
+		|| (scalar_bytes != sizeof(float) && scalar_bytes != sizeof(double)) || element_count == 0u)
 	{
 		return false;
 	}
 
+	const auto payload = input.tellg();
+	input.seekg(0, std::ios::end);
+	if (input.tellg() - payload != static_cast<std::streamoff>(2) * element_count * scalar_bytes) return false;
+	input.seekg(payload);
 	positions.resize(element_count);
 	velocities.resize(element_count);
+	if (scalar_bytes != sizeof(ScalarType)) {
+		using OtherScalar = std::conditional<sizeof(ScalarType) == sizeof(float), double, float>::type;
+		Eigen::Matrix<OtherScalar, Eigen::Dynamic, 1> stored(element_count);
+		for (VectorX* target : {&positions, &velocities}) {
+			if (!input.read(reinterpret_cast<char*>(stored.data()), stored.size() * scalar_bytes)) return false;
+			*target = stored.cast<ScalarType>();
+		}
+		return true;
+	}
 	input.read(reinterpret_cast<char*>(positions.data()), positions.size() * sizeof(ScalarType));
 	input.read(reinterpret_cast<char*>(velocities.data()), velocities.size() * sizeof(ScalarType));
 	return static_cast<bool>(input);
