@@ -2290,6 +2290,32 @@ bool Simulation::finalizeCS2GpuState(ScalarType& max_position, ScalarType& max_d
 	glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 16, collisionVelocityID);
 	glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 18, csPositionID);
 
+	glUseProgram(cs2_state_program);
+	static GLint mode_location = -1;
+	static GLint vertex_count_location = -1;
+	static GLint timestep_location = -1;
+	static GLint damping_location = -1;
+	static GLint acceleration_location = -1;
+	if (mode_location < 0)
+	{
+		mode_location = glGetUniformLocation(cs2_state_program, "update_mode");
+		vertex_count_location = glGetUniformLocation(cs2_state_program, "vertex_count");
+		timestep_location = glGetUniformLocation(cs2_state_program, "timestep");
+		damping_location = glGetUniformLocation(cs2_state_program, "damping_coefficient");
+		acceleration_location = glGetUniformLocation(cs2_state_program, "acceleration");
+	}
+	glUniform1i(mode_location, 0);
+	glUniform1ui(vertex_count_location, static_cast<GLuint>(m_mesh->m_vertices_number));
+	glUniform1f(timestep_location, static_cast<float>(m_h));
+	glUniform1f(damping_location, static_cast<float>(m_damping_coefficient));
+	glUniform3f(acceleration_location, 0.0f, 0.0f, 0.0f);
+	glDispatchCompute(group_count, 1, 1);
+	glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
+
+	// Match the CPU update order: derive and damp velocity from the solved
+	// position before collision, then let collision modify that velocity.
+	// The final copy makes the persistent position authoritative after the
+	// collision position correction without recomputing its velocity.
 	if (resolve_collision && m_processing_collision && m_scene && !m_scene->IsEmpty())
 	{
 		uploadCSCollisionPrimitives();
@@ -2316,29 +2342,16 @@ bool Simulation::finalizeCS2GpuState(ScalarType& max_position, ScalarType& max_d
 			++g_cs_profile_persistent_collision_dispatches;
 			glDispatchCompute(group_count, 1, 1);
 			glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+
+			const std::size_t vector_buffer_bytes = static_cast<std::size_t>(m_mesh->m_system_dimension) * sizeof(ScalarType);
+			glBindBuffer(GL_COPY_READ_BUFFER, xID);
+			glBindBuffer(GL_COPY_WRITE_BUFFER, csPositionID);
+			glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, vector_buffer_bytes);
+			glBindBuffer(GL_COPY_READ_BUFFER, 0);
+			glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+			glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
 		}
 	}
-	glUseProgram(cs2_state_program);
-	static GLint mode_location = -1;
-	static GLint vertex_count_location = -1;
-	static GLint timestep_location = -1;
-	static GLint damping_location = -1;
-	static GLint acceleration_location = -1;
-	if (mode_location < 0)
-	{
-		mode_location = glGetUniformLocation(cs2_state_program, "update_mode");
-		vertex_count_location = glGetUniformLocation(cs2_state_program, "vertex_count");
-		timestep_location = glGetUniformLocation(cs2_state_program, "timestep");
-		damping_location = glGetUniformLocation(cs2_state_program, "damping_coefficient");
-		acceleration_location = glGetUniformLocation(cs2_state_program, "acceleration");
-	}
-	glUniform1i(mode_location, 0);
-	glUniform1ui(vertex_count_location, static_cast<GLuint>(m_mesh->m_vertices_number));
-	glUniform1f(timestep_location, static_cast<float>(m_h));
-	glUniform1f(damping_location, static_cast<float>(m_damping_coefficient));
-	glUniform3f(acceleration_location, 0.0f, 0.0f, 0.0f);
-	glDispatchCompute(group_count, 1, 1);
-	glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
 
 	std::vector<float> state_stats(static_cast<std::size_t>(group_count) * 2u, 0.0f);
 	glBindBuffer(GL_SHADER_STORAGE_BUFFER, csStateStatsID);
